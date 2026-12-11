@@ -19,10 +19,11 @@ import (
 	"testing"
 	"time"
 
-	josev3 "github.com/go-jose/go-jose/v3"
+	providerjose "authelia.com/provider/jose"
+	"authelia.com/provider/oauth2"
+	oauth2jwt "authelia.com/provider/oauth2/token/jwt"
 	josev4 "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -37,22 +38,22 @@ type assertionHarness struct {
 	key      *ecdsa.PrivateKey
 	otherKey *ecdsa.PrivateKey // signs for assertionTestOtherClientID
 	store    *assertionStore
-	strategy fosite.ClientAuthenticationStrategy
+	strategy oauth2.ClientAuthenticationStrategy
 	now      time.Time
 }
 
-func newAssertionClient(id string, key *ecdsa.PrivateKey) *fosite.DefaultOpenIDConnectClient {
-	return &fosite.DefaultOpenIDConnectClient{
-		DefaultClient: &fosite.DefaultClient{ID: id},
-		JSONWebKeys: &josev3.JSONWebKeySet{Keys: []josev3.JSONWebKey{{
+func newAssertionClient(id string, key *ecdsa.PrivateKey) *oauth2.DefaultJARClient {
+	return &oauth2.DefaultJARClient{
+		DefaultClient: &oauth2.DefaultClient{ID: id},
+		JSONWebKeys: &providerjose.JSONWebKeySet{Keys: []providerjose.JSONWebKey{{
 			Key: &key.PublicKey, KeyID: assertionTestKeyID, Use: "sig", Algorithm: "ES256",
 		}}},
-		TokenEndpointAuthMethod:           "private_key_jwt",
-		TokenEndpointAuthSigningAlgorithm: "ES256",
+		TokenEndpointAuthMethod:     "private_key_jwt",
+		TokenEndpointAuthSigningAlg: "ES256",
 	}
 }
 
-func newAssertionHarness(t *testing.T, mutateClient func(*fosite.DefaultOpenIDConnectClient)) *assertionHarness {
+func newAssertionHarness(t *testing.T, mutateClient func(*oauth2.DefaultJARClient)) *assertionHarness {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -66,19 +67,25 @@ func newAssertionHarness(t *testing.T, mutateClient func(*fosite.DefaultOpenIDCo
 	store := &assertionStore{
 		seen:   map[string]struct{}{},
 		setExp: map[string]time.Time{},
-		clients: map[string]fosite.Client{
+		clients: map[string]oauth2.Client{
 			assertionTestClientID:      client,
 			assertionTestOtherClientID: newAssertionClient(assertionTestOtherClientID, otherKey),
 		},
 	}
-	cfg := &fosite.Config{AccessTokenIssuer: assertionTestIssuer, TokenURL: assertionTestTokenURL}
+	cfg := &oauth2.Config{
+		Issuer:                               assertionTestIssuer,
+		EndpointURLs:                         oauth2.EndpointURLs{Token: assertionTestTokenURL},
+		DisableClientAssertionIssuerAudience: true,
+		JWTClockSkew:                         -1,
+	}
+	cfg.JWTStrategy = &oauth2jwt.DefaultStrategy{Config: cfg}
 	h := &assertionHarness{key: key, otherKey: otherKey, store: store, now: time.Now()}
 	now := func() time.Time { return h.now }
 	wrapped := newClientAssertionExpiryStore(store, now)
-	provider := fosite.NewOAuth2Provider(wrapped, newClientAssertionAudienceConfig(cfg))
+	defaultStrategy := &oauth2.DefaultClientAuthenticationStrategy{Store: wrapped, Config: cfg}
 	h.strategy = newClientAssertionErrorStrategy(newClientAssertionAudienceStrategy(
-		newClientAssertionClockSkewStrategy(provider.DefaultClientAuthenticationStrategy, wrapped, now, true),
-		cfg.AccessTokenIssuer))
+		newClientAssertionClockSkewStrategy(defaultStrategy, wrapped, now, true),
+		cfg.Issuer))
 	return h
 }
 
@@ -102,7 +109,7 @@ func (h *assertionHarness) skewIAT(c *jwt.Claims) {
 // extra sets further form values.
 func (h *assertionHarness) authenticate(
 	t *testing.T, jti string, mutate func(*jwt.Claims), extra url.Values,
-) (fosite.Client, error) {
+) (oauth2.Client, error) {
 	t.Helper()
 	claims := h.claims(jti)
 	if mutate != nil {
@@ -113,7 +120,7 @@ func (h *assertionHarness) authenticate(
 
 func (h *assertionHarness) authenticateAssertion(
 	t *testing.T, assertion string, extra url.Values,
-) (fosite.Client, error) {
+) (oauth2.Client, error) {
 	t.Helper()
 	form := url.Values{
 		"client_assertion_type": {privateKeyJWTAssertionType},
@@ -123,14 +130,16 @@ func (h *assertionHarness) authenticateAssertion(
 		form[k] = v
 	}
 	req := httptest.NewRequest(http.MethodPost, assertionTestTokenURL, strings.NewReader(form.Encode()))
-	return h.strategy(context.Background(), req, form)
+	ctx := context.Background()
+	client, _, err := h.strategy.AuthenticateClient(ctx, req, form, (&oauth2.Config{}).GetTokenEndpointClientAuthStrategy(ctx))
+	return client, err
 }
 
-func requireInvalidClient(t *testing.T, err error) *fosite.RFC6749Error {
+func requireInvalidClient(t *testing.T, err error) *oauth2.RFC6749Error {
 	t.Helper()
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr)
-	assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+	assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 	assert.Equal(t, http.StatusUnauthorized, rfcErr.CodeField)
 	return rfcErr
 }
@@ -299,8 +308,10 @@ func TestClientAssertionClockSkew(t *testing.T) {
 				h.skewIAT(c)
 				c.Subject = "someone-else"
 			},
-			extra:    url.Values{"client_id": {assertionTestClientID}},
-			wantHint: "Claim 'sub'",
+			extra: url.Values{"client_id": {assertionTestClientID}},
+			// Authelia rejects mismatched form client_id vs assertion sub before
+			// claim validation, using uniform invalid_client hint (details in DebugField).
+			wantHint: "required credentials",
 		},
 		{
 			name: "skewed assertion without a jti",
@@ -540,14 +551,17 @@ func TestClientAssertionAudienceStrategy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var nextCalls int
-			want := &fosite.DefaultClient{ID: assertionTestClientID}
-			strategy := newClientAssertionAudienceStrategy(
-				func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
+			want := &oauth2.DefaultClient{ID: assertionTestClientID}
+			strategy := newClientAssertionAudienceStrategy(&stubClientAuthStrategy{
+				authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
 					nextCalls++
-					return want, nil
-				}, assertionTestIssuer)
+					return want, "private_key_jwt", nil
+				},
+			}, assertionTestIssuer)
 
-			client, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/oauth/token", nil), tt.form)
+			client, _, err := strategy.AuthenticateClient(
+				context.Background(), httptest.NewRequest(http.MethodPost, "/oauth/token", nil), tt.form, nil,
+			)
 
 			if tt.wantNext {
 				require.NoError(t, err)
@@ -643,19 +657,20 @@ func TestClientAssertionClockSkew_FallbackRefusals(t *testing.T) {
 
 		_, err := h.authenticateAssertion(t, forged, url.Values{"client_id": {assertionTestOtherClientID}})
 		require.Error(t, err)
-		assert.Contains(t, requireInvalidClient(t, err).HintField, "Claim 'iss'",
-			"fosite verifies B's signature and hits the time error, so the fallback must refuse on iss")
+		rfcErr := requireInvalidClient(t, err)
+		assert.Contains(t, rfcErr.DebugField, "MUST identify the same client as the client assertion",
+			"provider must refuse mismatched client_id before accepting or reserving the jti")
 		assert.Zero(t, h.store.validCalls)
 		assert.Empty(t, h.store.seen)
 	})
 
 	laterClients := []struct {
 		name  string
-		build func(h *assertionHarness) fosite.Client
+		build func(h *assertionHarness) oauth2.Client
 	}{
 		{
 			name: "a client that changed authentication method is refused",
-			build: func(h *assertionHarness) fosite.Client {
+			build: func(h *assertionHarness) oauth2.Client {
 				changed := newAssertionClient(assertionTestClientID, h.key)
 				changed.TokenEndpointAuthMethod = "client_secret_basic"
 				return changed
@@ -663,8 +678,8 @@ func TestClientAssertionClockSkew_FallbackRefusals(t *testing.T) {
 		},
 		{
 			name: "a client that is no longer an OpenID Connect client is refused",
-			build: func(*assertionHarness) fosite.Client {
-				return &fosite.DefaultClient{ID: assertionTestClientID}
+			build: func(*assertionHarness) oauth2.Client {
+				return &oauth2.DefaultClient{ID: assertionTestClientID}
 			},
 		},
 	}
@@ -688,7 +703,7 @@ func TestRecoverSkewedClientAssertion_UnreadableClaims(t *testing.T) {
 	t.Parallel()
 
 	store := &assertionStore{seen: map[string]struct{}{}, setExp: map[string]time.Time{}}
-	fositeErr := fosite.ErrInvalidClient.WithHint("fosite's time error")
+	fositeErr := oauth2.ErrInvalidClient.WithHint("fosite's time error")
 	form := url.Values{"client_id": {assertionTestClientID}}
 
 	client, err := recoverSkewedClientAssertion(
@@ -741,9 +756,9 @@ func TestClientAssertionClockSkew_StorageFailures(t *testing.T) {
 				tt.configure(h.store)
 
 				_, err := h.authenticate(t, "jti-storage", path.mutate(h), nil)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfcErr)
-				assert.Equal(t, fosite.ErrServerError.ErrorField, rfcErr.ErrorField)
+				assert.Equal(t, oauth2.ErrServerError.ErrorField, rfcErr.ErrorField)
 				assert.Equal(t, http.StatusInternalServerError, rfcErr.CodeField)
 			})
 		}
@@ -756,7 +771,7 @@ func TestClientAssertionClockSkew_StorageFailures(t *testing.T) {
 // an assertion that has a time problem and one of these problems never reaches
 // the fallback. Each case asserts fosite's own hint for the non-time problem;
 // the fallback re-checks the authentication method, so only that hint shows
-// the refusal came from fosite. A fosite release that validates claims first
+// the refusal came from oauth2. A fosite release that validates claims first
 // fails these tests.
 func TestClientAssertionClockSkew_FositeOrder(t *testing.T) {
 	t.Parallel()
@@ -770,14 +785,16 @@ func TestClientAssertionClockSkew_FositeOrder(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		mutateClient func(*fosite.DefaultOpenIDConnectClient)
+		mutateClient func(*oauth2.DefaultJARClient)
 		claims       func(h *assertionHarness) func(*jwt.Claims)
 		sign         func(t *testing.T, h *assertionHarness, claims jwt.Claims) string
 		wantHint     string // fosite's hint for the non-time problem; empty skips the check
 	}{
 		{
-			name:     "bad signature and expired",
-			wantHint: "Unable to verify the integrity",
+			name: "bad signature and expired",
+			// Authelia reports bad signature with a uniform HintField and puts
+			// the specific signature failure in DebugField.
+			wantHint: "required credentials",
 			claims:   expired,
 			sign: func(t *testing.T, _ *assertionHarness, claims jwt.Claims) string {
 				t.Helper()
@@ -796,7 +813,7 @@ func TestClientAssertionClockSkew_FositeOrder(t *testing.T) {
 		},
 		{
 			name: "client_secret client and issued in the future",
-			mutateClient: func(c *fosite.DefaultOpenIDConnectClient) {
+			mutateClient: func(c *oauth2.DefaultJARClient) {
 				c.TokenEndpointAuthMethod = "client_secret_basic"
 			},
 			claims:   func(h *assertionHarness) func(*jwt.Claims) { return h.skewIAT },
@@ -804,8 +821,8 @@ func TestClientAssertionClockSkew_FositeOrder(t *testing.T) {
 		},
 		{
 			name: "wrong signing algorithm and expired",
-			mutateClient: func(c *fosite.DefaultOpenIDConnectClient) {
-				c.TokenEndpointAuthSigningAlgorithm = "RS256"
+			mutateClient: func(c *oauth2.DefaultJARClient) {
+				c.TokenEndpointAuthSigningAlg = "RS256"
 			},
 			claims:   expired,
 			wantHint: "enforces signing algorithm",
@@ -852,7 +869,11 @@ func TestClientAssertionClockSkew_FositeTimeBoundaries(t *testing.T) {
 		mutate func(nowSec int64, c *jwt.Claims)
 		wantOK bool
 	}{
-		{name: "exp in the current second", mutate: func(nowSec int64, c *jwt.Claims) { c.Expiry = at(nowSec) }, wantOK: true},
+		// Authelia compares exp at nanosecond precision (now > exp), so an exp
+		// equal to the truncated current second is already sub-second in the past
+		// and rejected by the stock strategy (then recovered by ToolHive's skew
+		// strategy).
+		{name: "exp in the current second", mutate: func(nowSec int64, c *jwt.Claims) { c.Expiry = at(nowSec) }},
 		{name: "exp one second past", mutate: func(nowSec int64, c *jwt.Claims) { c.Expiry = at(nowSec - 1) }},
 		{name: "iat in the current second", mutate: func(nowSec int64, c *jwt.Claims) { c.IssuedAt = at(nowSec) }, wantOK: true},
 		{name: "iat one second ahead", mutate: func(nowSec int64, c *jwt.Claims) { c.IssuedAt = at(nowSec + 1) }},
@@ -865,9 +886,14 @@ func TestClientAssertionClockSkew_FositeTimeBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newAssertionHarness(t, nil)
-			cfg := &fosite.Config{AccessTokenIssuer: assertionTestIssuer, TokenURL: assertionTestTokenURL}
-			fositeStrategy := fosite.NewOAuth2Provider(h.store, newClientAssertionAudienceConfig(cfg)).
-				DefaultClientAuthenticationStrategy
+			cfg := &oauth2.Config{
+				Issuer:                               assertionTestIssuer,
+				EndpointURLs:                         oauth2.EndpointURLs{Token: assertionTestTokenURL},
+				DisableClientAssertionIssuerAudience: true,
+				JWTClockSkew:                         -1,
+			}
+			cfg.JWTStrategy = &oauth2jwt.DefaultStrategy{Config: cfg}
+			providerStrategy := &oauth2.DefaultClientAuthenticationStrategy{Store: h.store, Config: cfg}
 
 			const attempts = 5
 			for attempt := 1; attempt <= attempts; attempt++ {
@@ -888,7 +914,8 @@ func TestClientAssertionClockSkew_FositeTimeBoundaries(t *testing.T) {
 				}
 				req := httptest.NewRequest(http.MethodPost, assertionTestTokenURL, strings.NewReader(form.Encode()))
 
-				_, err := fositeStrategy(context.Background(), req, form)
+				ctx := context.Background()
+				_, _, err := providerStrategy.AuthenticateClient(ctx, req, form, cfg.GetTokenEndpointClientAuthStrategy(ctx))
 
 				if time.Now().Unix() != nowSec {
 					if attempt == attempts {
@@ -931,7 +958,7 @@ func TestNewAuthorizationServer_ClientAssertionClockSkew(t *testing.T) {
 		t.Helper()
 		provider, err := NewAuthorizationServer(config, h.store, nil)
 		require.NoError(t, err)
-		fositeProvider, ok := provider.(*fosite.Fosite)
+		fositeProvider, ok := provider.(*oauth2.Fosite)
 		require.True(t, ok)
 
 		claims := h.claims("jti-provider")
@@ -942,7 +969,7 @@ func TestNewAuthorizationServer_ClientAssertionClockSkew(t *testing.T) {
 			"client_assertion":      {signAssertion(t, h.key, assertionTestKeyID, claims)},
 		}
 		req := httptest.NewRequest(http.MethodPost, assertionTestTokenURL, strings.NewReader(form.Encode()))
-		_, err = fositeProvider.AuthenticateClient(context.Background(), req, form)
+		_, _, err = fositeProvider.AuthenticateClient(context.Background(), req, form)
 		return err
 	}
 
@@ -957,19 +984,21 @@ func TestNewAuthorizationServer_ClientAssertionClockSkew(t *testing.T) {
 		h.store.validErr = errors.New("redis: connection refused")
 		h.store.recordValidErr = true
 
-		var rfcErr *fosite.RFC6749Error
+		var rfcErr *oauth2.RFC6749Error
 		require.ErrorAs(t, authenticate(t, h, config), &rfcErr)
-		assert.Equal(t, fosite.ErrServerError.ErrorField, rfcErr.ErrorField)
+		assert.Equal(t, oauth2.ErrServerError.ErrorField, rfcErr.ErrorField)
 	})
 
 	t.Run("a caller-supplied strategy gets no recovery", func(t *testing.T) {
 		t.Parallel()
 		custom := *config
-		customFosite := *config.Config
-		customFosite.ClientAuthenticationStrategy = func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-			return nil, errors.New("Token is expired")
+		customFosite := cloneOAuth2Config(config.Config)
+		customFosite.ClientAuthenticationStrategy = &stubClientAuthStrategy{
+			authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+				return nil, "", errors.New("Token is expired")
+			},
 		}
-		custom.Config = &customFosite
+		custom.Config = customFosite
 		h := newAssertionHarness(t, nil)
 
 		err := authenticate(t, h, &custom)

@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 )
 
 // privateKeyJWTAssertionType is the client_assertion_type for private_key_jwt
@@ -75,27 +76,49 @@ func NewClientAssertionStoreFailureContext(ctx context.Context) (context.Context
 // misconfiguration is returned unchanged, and a storage failure while checking
 // or recording the jti is reported by the storage backend through
 // RecordClientAssertionStoreFailure and returned as server_error (HTTP 500).
-func newClientAssertionErrorStrategy(next fosite.ClientAuthenticationStrategy) fosite.ClientAuthenticationStrategy {
-	return func(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-		if !isPrivateKeyJWTRequest(form) {
-			return next(ctx, r, form)
-		}
-		ctx, storeFailure := NewClientAssertionStoreFailureContext(ctx)
-		client, err := next(ctx, r, form)
-		if err == nil {
-			return client, nil
-		}
-		if failure := storeFailure(); failure != nil {
-			return nil, fosite.ErrServerError.WithWrap(failure).WithDebug(failure.Error())
-		}
-		return client, mapClientAssertionError(err)
-	}
+type clientAssertionErrorStrategy struct {
+	next oauth2.ClientAuthenticationStrategy
 }
 
-// isClientAssertionTimeError reports whether err is one of the bare time
-// validation errors in clientAssertionClaimErrors.
+func newClientAssertionErrorStrategy(next oauth2.ClientAuthenticationStrategy) oauth2.ClientAuthenticationStrategy {
+	return &clientAssertionErrorStrategy{next: next}
+}
+
+func (s *clientAssertionErrorStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.next.AuthMethodsSupported(ctx)
+}
+
+func (s *clientAssertionErrorStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	if form.Get("client_assertion_type") == privateKeyJWTAssertionType && form.Get("client_assertion") == "" {
+		return nil, "", oauth2.ErrInvalidRequest.WithHint(
+			"The request parameter 'client_assertion' must be set when using 'client_assertion_type' of " +
+				"'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'.")
+	}
+	if !isPrivateKeyJWTRequest(form) {
+		return s.next.AuthenticateClient(ctx, r, form, strategy)
+	}
+	ctx, storeFailure := NewClientAssertionStoreFailureContext(ctx)
+	client, method, err := s.next.AuthenticateClient(ctx, r, form, strategy)
+	if err == nil {
+		return client, method, nil
+	}
+	if failure := storeFailure(); failure != nil {
+		return nil, "", oauth2.ErrServerError.WithWrap(failure).WithDebug(failure.Error())
+	}
+	return client, method, mapClientAssertionError(err)
+}
+
+// isClientAssertionTimeError reports whether err is a JWT time-claim validation
+// failure (expired, used before issued, or not valid yet) and nothing else.
 func isClientAssertionTimeError(err error) bool {
-	var rfcErr *fosite.RFC6749Error
+	var valErr *jwt.ValidationError
+	if errors.As(err, &valErr) && valErr.Errors != 0 {
+		const timeFlags = jwt.ValidationErrorExpired | jwt.ValidationErrorIssuedAt | jwt.ValidationErrorNotValidYet
+		return valErr.Errors&^timeFlags == 0
+	}
+	var rfcErr *oauth2.RFC6749Error
 	if errors.As(err, &rfcErr) {
 		return false
 	}
@@ -104,24 +127,18 @@ func isClientAssertionTimeError(err error) bool {
 }
 
 func mapClientAssertionError(err error) error {
-	var rfcErr *fosite.RFC6749Error
-	if errors.As(err, &rfcErr) {
-		switch rfcErr.ErrorField {
-		// invalid_request: fosite's findPublicKey reports an unknown kid or no
-		// matching key this way. It also covers "server configuration does not
-		// support OpenID Connect specific authentication methods", which fosite
-		// returns when the client is not an OpenIDConnectClient, as for a SPIFFE
-		// static client; that case is remapped here to invalid_client too.
-		// jti_known: a replayed jti.
-		case fosite.ErrInvalidRequest.ErrorField, fosite.ErrJTIKnown.ErrorField:
-			return fosite.ErrInvalidClient.WithHint(rfcErr.HintField).WithWrap(err)
-		}
-		return err
-	}
 	if isClientAssertionTimeError(err) {
-		return fosite.ErrInvalidClient.
+		return oauth2.ErrInvalidClient.
 			WithHint("The 'client_assertion' claims could not be validated, check the iat, nbf and exp values.").
 			WithWrap(err)
+	}
+	var rfcErr *oauth2.RFC6749Error
+	if errors.As(err, &rfcErr) {
+		switch rfcErr.ErrorField {
+		case oauth2.ErrInvalidRequest.ErrorField, oauth2.ErrJTIKnown.ErrorField:
+			return oauth2.ErrInvalidClient.WithHint(rfcErr.HintField).WithWrap(err)
+		}
+		return err
 	}
 	return err
 }

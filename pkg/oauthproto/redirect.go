@@ -104,6 +104,6 @@ func isRedirectURISecureStrict(u *url.URL) bool {
 }
 
 func isLocalhostRedirect(u *url.URL) bool {
-	hn := u.Hostname()
+	hn := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	return strings.HasSuffix(hn, ".localhost") || net.ParseIP(hn).IsLoopback() || hn == "localhost"
 }

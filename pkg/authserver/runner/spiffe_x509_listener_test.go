@@ -378,7 +378,7 @@ func TestEmbeddedAuthServer_SPIFFEClientCredentialsOnlyDoesNotEnableTokenExchang
 				}
 			},
 			wantCode:  http.StatusBadRequest,
-			wantError: "invalid_request",
+			wantError: "unsupported_grant_type",
 		},
 	}
 	for _, tt := range tests {
